@@ -1,0 +1,139 @@
+name: art-pipeline
+# PNG -> cut-out -> (optional Real-ESRGAN) -> vtracer SVG -> SVGO -> print PNG + QC, on a PUBLIC runner repo.
+# Inputs and outputs are AES-256-GCM blobs (tools/klr_crypt.py, secret KL_RUNNER_KEY): nothing readable is committed, logged or uploaded.
+# Input: branch <bundle> holding in.enc = tar of designs/_downloads/<day>/chatgpt/<id>.png (+ designs/chatgpt-queue/queue.csv rows).
+# Output artifact "art-results-enc": art-results.enc = tar of designs/vector/<id>/..., REPORT.md, SHEET-*.jpg (decrypt locally).
+on:
+  workflow_dispatch:
+    inputs:
+      bundle: { description: 'input branch (in/<random>) holding in.enc', required: true }
+      upscale: { description: '1 = Real-ESRGAN x4 before tracing', default: '0' }
+      raster: { description: 'ids that stay raster, comma separated', default: '' }
+      per_shard: { description: 'images per parallel job', default: '6' }
+      sr_model: { description: 'x4plus | dat-x4 | hat-x4 | hat-gan', default: 'x4plus' }
+      cutout_model: { description: 'isnet-general-use | birefnet-hr-matting', default: 'isnet-general-use' }
+permissions: { contents: read }
+env:
+  KL_RUNNER_KEY: ${{ secrets.KL_RUNNER_KEY }}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      n: ${{ steps.m.outputs.n }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch + decrypt input
+        env: { BUNDLE: '${{ inputs.bundle }}' }
+        run: |
+          pip install -q cryptography
+          git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
+          python3 tools/klr_crypt.py dec in.enc in.tar > /dev/null && rm in.enc
+      - id: m
+        env: { PER: '${{ inputs.per_shard }}', RASTER: '${{ inputs.raster }}' }
+        run: |
+          python3 - <<'EOF'
+          import os, json, tarfile
+          names = tarfile.open("in.tar").getnames()
+          ids = sorted({os.path.basename(n)[:-4] for n in names if "/chatgpt/" in n and n.endswith(".png")})
+          per = max(1, int(os.environ["PER"] or 6))
+          sh = [ids[i:i + per] for i in range(0, len(ids), per)][:20]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": [{"k": k, "ids": ",".join(s)} for k, s in enumerate(sh)]}) + "\n"); f.write(f"n={len(ids)}\n")
+          print(len(ids), "images in", len(sh), "shards")
+          EOF
+  run:
+    needs: plan
+    if: needs.plan.outputs.n != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    env:
+      ART_IDS: ${{ matrix.ids }}
+      U2NET_HOME: ${{ github.workspace }}/.u2net
+      ART_SR_MODEL: ${{ inputs.sr_model || 'x4plus' }}
+      ART_CUTOUT: ${{ inputs.cutout_model || 'isnet-general-use' }}
+      HF_HOME: ${{ github.workspace }}/.hf
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11', cache: pip, cache-dependency-path: requirements-assets.txt }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: install
+        run: |
+          pip install -q -r requirements-assets.txt numpy cryptography
+          npm i --silent --no-save --prefix pod-sync/bin/svgo svgo@3.3.2
+      - name: install torch + models
+        if: inputs.upscale == '1' || inputs.raster != '' || inputs.cutout_model == 'birefnet-hr-matting'
+        run: |
+          pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install -q spandrel opencv-python-headless
+          bash pod-sync/tools/art_models.sh "$ART_SR_MODEL" "$ART_CUTOUT"
+      - uses: actions/cache@v4
+        with: { path: .u2net, key: u2net-isnet-general-use }
+      - uses: actions/cache@v4
+        if: inputs.cutout_model == 'birefnet-hr-matting'
+        with: { path: .hf, key: hf-birefnet-hr-matting }
+      - name: fetch + decrypt input
+        env: { BUNDLE: '${{ inputs.bundle }}' }
+        run: |
+          git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
+          python3 tools/klr_crypt.py dec in.enc in.tar > /dev/null && rm in.enc && tar -xf in.tar && rm in.tar
+      - name: pipeline (log kept inside the encrypted output)
+        env: { RASTER: '${{ inputs.raster }}' }
+        run: |
+          R=$(python3 -c "import os;s=set(os.environ['ART_IDS'].split(','));print(' '.join(i for i in os.environ['RASTER'].split(',') if i in s))")
+          python pod-sync/tools/art_pipeline.py ${{ inputs.upscale == '1' && '--upscale' || '' }} ${R:+--raster $R} > pipeline.log 2>&1 || echo "pipeline exit $?"
+          mkdir -p designs/vector
+          mv designs/vector/SHEET.jpg designs/vector/SHEET-${{ matrix.k }}.jpg 2>/dev/null || true
+          mv designs/vector/QC.md designs/vector/QC-${{ matrix.k }}.md 2>/dev/null || true
+          mv pipeline.log designs/vector/pipeline-${{ matrix.k }}.log
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, "pod-sync/tools"); import quality_score as Q
+          for rid in os.environ["ART_IDS"].split(","):
+              try: r = Q.score(rid)
+              except Exception as e: r = {"error": str(e)}
+              if r is not None and os.path.isdir(f"designs/vector/{rid}"):
+                  json.dump({k: r.get(k) for k in ("auto", "visual", "total", "gates", "pts", "error")}, open(f"designs/vector/{rid}/quality.json", "w"), indent=1)
+          PY
+          cd designs/vector && find . \( -name art.svg -o -name print.png -o -name print_raster.png -o -name qc.json -o -name quality.json -o -name 'SHEET-*.jpg' -o -name 'QC-*.md' -o -name 'pipeline-*.log' \) -print0 | tar --null -cf ../../out.tar -T -
+          cd ../.. && python3 tools/klr_crypt.py enc out.tar out-${{ matrix.k }}.enc && rm out.tar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'art-${{ matrix.k }}', path: 'out-*.enc', if-no-files-found: ignore, retention-days: 3 }
+  report:
+    needs: [plan, run]
+    if: always() && needs.plan.outputs.n != '0'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'art-*', path: enc, merge-multiple: true }
+      - name: merge + report (encrypted)
+        run: |
+          pip install -q cryptography
+          mkdir -p v
+          for f in enc/*.enc; do python3 tools/klr_crypt.py dec "$f" x.tar > /dev/null && tar -xf x.tar -C v && rm x.tar; done
+          python3 - <<'EOF' > v/REPORT.md
+          import glob, json, os
+          rows = []
+          for q in sorted(glob.glob("v/*/qc.json")):
+              d = json.load(open(q)); rid = q.split("/")[-2]
+              qf = os.path.join(os.path.dirname(q), "quality.json"); g = json.load(open(qf)) if os.path.exists(qf) else {}
+              gates = "; ".join(g.get("gates") or []) or ("-" if g else "?")
+              rast = "yes" if os.path.exists(os.path.join(os.path.dirname(q), "print_raster.png")) else ""
+              rows.append((rid, str(d.get("status", "?"))[:60], d.get("print_size", ""), d.get("paths", ""), d.get("match", ""), g.get("auto", ""), gates, rast))
+          ok = sum(r[1].startswith("PASS") and r[6] == "-" for r in rows)
+          print(f"# art-pipeline\n\nPASS (qc + quality gates) {ok}/{len(rows)}. Auto score /60; the 40 visual points need an eye review.\n")
+          print("| id | qc | print | paths | match % | auto /60 | gates | raster |\n|---|---|---|---|---|---|---|---|")
+          for r in rows: print("| " + " | ".join(map(str, r)) + " |")
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(f"art-pipeline: PASS {ok}/{len(rows)} (details encrypted in art-results-enc)\n")
+          EOF
+          tar -cf r.tar -C v . && python3 tools/klr_crypt.py enc r.tar art-results.enc && rm -rf r.tar v
+      - uses: actions/upload-artifact@v4
+        with: { name: art-results-enc, path: art-results.enc, retention-days: 3 }

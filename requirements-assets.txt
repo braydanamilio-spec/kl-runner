@@ -1,0 +1,5 @@
+vtracer
+resvg-py
+pillow
+rembg
+onnxruntime
