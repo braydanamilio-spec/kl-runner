@@ -82,7 +82,7 @@ jobs:
         env: { BUNDLE: '${{ inputs.bundle }}' }
         run: |
           git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
-          python3 tools/klr_crypt.py dec in.enc in.tar > /dev/null && rm in.enc && tar -xf in.tar && rm in.tar
+          python3 tools/klr_crypt.py dec in.enc in.tar > /dev/null && rm in.enc && tar -xf in.tar && rm in.tar && find designs -name '._*' -delete
       - name: pipeline (log kept inside the encrypted output)
         env: { RASTER: '${{ inputs.raster }}' }
         run: |
