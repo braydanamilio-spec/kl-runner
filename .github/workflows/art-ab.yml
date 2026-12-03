@@ -1,0 +1,53 @@
+name: art-ab
+# A/B of cut-out (isnet vs BiRefNet HR-matting) and upscale (x4plus vs DAT / HAT) on approved designs (pod-sync/tools/art_ab.py).
+# Input: branch <bundle> with in.enc (tar of the approved PNGs, AES-256-GCM). Output: art-ab-<part>-enc (AB.md, AB.json, AB-<id>.jpg, log), encrypted.
+on:
+  workflow_dispatch:
+    inputs:
+      bundle: { description: 'input branch (in/<random>) holding in.enc', required: true }
+      cutout: { description: 'cut-out models', default: 'isnet-general-use,birefnet-hr-matting' }
+      sr: { description: 'upscale models', default: 'x4plus,dat-x4,hat-x4' }
+permissions: { contents: read }
+env:
+  KL_RUNNER_KEY: ${{ secrets.KL_RUNNER_KEY }}
+jobs:
+  ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix: { part: [cutout, sr] }
+    env:
+      U2NET_HOME: ${{ github.workspace }}/.u2net
+      HF_HOME: ${{ github.workspace }}/.hf
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11', cache: pip, cache-dependency-path: requirements-assets.txt }
+      - name: install
+        env: { SR: '${{ inputs.sr }}', CUT: '${{ inputs.cutout }}' }
+        run: |
+          pip install -q -r requirements-assets.txt numpy cryptography
+          pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install -q spandrel opencv-python-headless
+          bash pod-sync/tools/art_models.sh "$SR" "$CUT"
+      - uses: actions/cache@v4
+        with: { path: .u2net, key: u2net-isnet-general-use }
+      - uses: actions/cache@v4
+        with: { path: .hf, key: hf-birefnet-hr-matting }
+      - name: fetch + decrypt input
+        env: { BUNDLE: '${{ inputs.bundle }}' }
+        run: |
+          git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
+          python3 tools/klr_crypt.py dec in.enc in.tar > /dev/null && rm in.enc && tar -xf in.tar && rm in.tar && find designs -name '._*' -delete
+      - name: A/B (log kept inside the encrypted output)
+        env: { SR: '${{ inputs.sr }}', CUT: '${{ inputs.cutout }}', PART: '${{ matrix.part }}' }
+        run: |
+          IDS=$(ls designs/_downloads/*/chatgpt/*.png | xargs -n1 basename | sed 's/\.png$//' | paste -sd, -)
+          if [ "$PART" = cutout ]; then A="--cutout $CUT --sr ="; else A="--cutout = --sr $SR"; fi
+          mkdir -p designs/vector/ab-$PART
+          python pod-sync/tools/art_ab.py --ids "$IDS" $A --out designs/vector/ab-$PART > designs/vector/ab-$PART/ab.log 2>&1 || echo "art_ab exit $?"
+          tar -cf out.tar -C designs/vector ab-$PART && python3 tools/klr_crypt.py enc out.tar ab-$PART.enc && rm out.tar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'art-ab-${{ matrix.part }}-enc', path: 'ab-*.enc', if-no-files-found: ignore, retention-days: 3 }
