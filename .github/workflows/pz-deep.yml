@@ -1,0 +1,74 @@
+name: pz-deep
+# Wizard preview pixel fit + "Personalize it" card checks on the live store (read-only: cart/add is intercepted and aborted).
+# Input: branch <bundle> with in.enc = encrypted JSON {"wizard": [handles], "studio": [handles], "cfgs": [...], "per": 4}.
+# Output: pz-deep-enc (PZ-DEEP.md, sheets, shots, per-job json + logs), encrypted. Job names carry only a shard index.
+on:
+  workflow_dispatch:
+    inputs:
+      bundle: { description: 'input branch (in/<random>) holding in.enc', required: true }
+permissions: { contents: read }
+env:
+  KL_RUNNER_KEY: ${{ secrets.KL_RUNNER_KEY }}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        env: { BUNDLE: '${{ inputs.bundle }}' }
+        run: |
+          pip install -q cryptography
+          git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
+          python3 tools/klr_crypt.py dec in.enc in.json > /dev/null
+          python3 theme-audit/pzd_jobs.py in.json count >> "$GITHUB_OUTPUT"
+  run:
+    needs: plan
+    name: run ${{ matrix.k }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: fetch + decrypt input
+        env: { BUNDLE: '${{ inputs.bundle }}', K: '${{ matrix.k }}' }
+        run: |
+          pip install -q cryptography
+          git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
+          python3 tools/klr_crypt.py dec in.enc in.json > /dev/null && rm in.enc
+          python3 theme-audit/pzd_jobs.py in.json job "$K" > job.env
+          grep -q '^CFG=iphone' job.env && echo B=webkit >> "$GITHUB_ENV" || echo B=chromium >> "$GITHUB_ENV"
+      - run: npm i --silent --no-save @playwright/test@1.49.1 && npx playwright install --with-deps "$B" > /dev/null
+      - name: pz-deep (log kept inside the encrypted output)
+        env: { SHARD: '${{ matrix.k }}', PACE: '8000' }
+        run: |
+          set -a; . ./job.env; set +a
+          mkdir -p theme-audit/out && node theme-audit/pz-deep.mjs > theme-audit/out/run-$SHARD.log 2>&1 || echo "pz-deep exit $?"
+          tar -cf out.tar -C theme-audit/out . && python3 tools/klr_crypt.py enc out.tar pzd-$SHARD.enc && rm out.tar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'pzd-${{ matrix.k }}', path: 'pzd-*.enc', if-no-files-found: ignore, retention-days: 3 }
+  report:
+    needs: run
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'pzd-*', path: enc, merge-multiple: true }
+      - name: report (encrypted)
+        run: |
+          pip install -q cryptography pillow
+          mkdir -p all out
+          for f in enc/*.enc; do n=$(basename "$f" .enc); mkdir -p "all/$n"; python3 tools/klr_crypt.py dec "$f" x.tar > /dev/null && tar -xf x.tar -C "all/$n" && rm x.tar; done
+          python3 theme-audit/pz-deep-report.py all out/PZ-DEEP.md > /dev/null 2> out/report.err || echo "report exit $?"
+          python3 theme-audit/pzd_jobs.py out/PZ-DEEP.md summary >> "$GITHUB_STEP_SUMMARY"
+          cp -r all out/raw && tar -cf r.tar -C out . && python3 tools/klr_crypt.py enc r.tar pz-deep.enc && rm -rf r.tar out all
+      - uses: actions/upload-artifact@v4
+        with: { name: pz-deep-enc, path: pz-deep.enc, retention-days: 3 }
