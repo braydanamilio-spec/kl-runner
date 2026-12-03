@@ -1,0 +1,98 @@
+name: site-matrix
+# Same plan as kl-ci site-matrix (20 jobs: full PDP coverage on pixel + rotating device spots + 2 Lighthouse jobs, then 10 anonymous
+# cart-add shards, never checkout). Input: branch <bundle> with in.enc = encrypted JSON {"handles": [...], "cart": "0", "seed": ""}.
+# Output: site-matrix-enc (CI-MATRIX.md + raw json/shots/logs), encrypted. Job names carry only an index.
+on:
+  workflow_dispatch:
+    inputs:
+      bundle: { description: 'input branch (in/<random>) holding in.enc', required: true }
+permissions: { contents: read }
+concurrency: { group: site-matrix, cancel-in-progress: false }
+env:
+  KL_RUNNER_KEY: ${{ secrets.KL_RUNNER_KEY }}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs: { matrix: '${{ steps.m.outputs.matrix }}' }
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        env: { BUNDLE: '${{ inputs.bundle }}' }
+        run: |
+          pip install -q cryptography
+          git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
+          python3 tools/klr_crypt.py dec in.enc in.json > /dev/null
+          python3 theme-audit/sm_jobs.py in.json count >> "$GITHUB_OUTPUT"
+  run:
+    needs: plan
+    name: run ${{ matrix.i }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: fetch + decrypt input
+        env: { BUNDLE: '${{ inputs.bundle }}', I: '${{ matrix.i }}' }
+        run: |
+          pip install -q cryptography
+          git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
+          python3 tools/klr_crypt.py dec in.enc in.json > /dev/null && rm in.enc
+          python3 theme-audit/sm_jobs.py in.json job "$I" > job.env
+          python3 -c "import json;json.dump(json.load(open('in.json'))['handles'],open('theme-audit/all-handles.json','w'))" && rm in.json
+          grep -q '^KIND=lh' job.env && echo KIND=lh >> "$GITHUB_ENV" || echo KIND=pdp >> "$GITHUB_ENV"
+      - name: install
+        if: env.KIND == 'pdp'
+        run: npm i --silent --no-save @playwright/test@1.49.1 axe-core@4.10.2 && npx playwright install --with-deps chromium firefox webkit > /dev/null
+      - name: PDP matrix / Lighthouse (log kept inside the encrypted output)
+        env: { SHARD: '${{ matrix.i }}', PACE: '9000' }
+        run: |
+          set -a; . ./job.env; set +a; mkdir -p theme-audit/out
+          if [ "$KIND" = pdp ]; then (node theme-audit/site-matrix.mjs || (sleep 30 && node theme-audit/site-matrix.mjs)) > theme-audit/out/run-$SHARD.log 2>&1 || echo "exit $?"
+          else bash theme-audit/lh-job.sh "$SHARD" $URLS > theme-audit/out/run-$SHARD.log 2>&1 || echo "exit $?"; fi
+          tar -cf o.tar -C theme-audit/out . && python3 tools/klr_crypt.py enc o.tar sm-$SHARD.enc && rm o.tar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'sm-${{ matrix.i }}', path: 'sm-*.enc', if-no-files-found: ignore, retention-days: 3 }
+  cartcheck:
+    needs: run
+    if: always()
+    name: cart ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: { shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: |
+          pip install -q cryptography; mkdir -p theme-audit/out
+          OFFSET=$(( ${{ matrix.shard }} * 6 )) LIMIT=6 SHARD=${{ matrix.shard }} OUT=theme-audit/out node theme-audit/cart-check.mjs > theme-audit/out/cart-${{ matrix.shard }}.log 2>&1 || echo "exit $?"
+          tar -cf o.tar -C theme-audit/out . && python3 tools/klr_crypt.py enc o.tar smc-${{ matrix.shard }}.enc && rm o.tar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'sm-cart-${{ matrix.shard }}', path: 'smc-*.enc', if-no-files-found: ignore, retention-days: 3 }
+  report:
+    needs: [run, cartcheck]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'sm-*', path: enc, merge-multiple: true }
+      - name: report (encrypted)
+        run: |
+          pip install -q cryptography; mkdir -p all
+          for f in enc/*.enc; do n=$(basename "$f" .enc); mkdir -p "all/$n"; python3 tools/klr_crypt.py dec "$f" x.tar > /dev/null && tar -xf x.tar -C "all/$n" && rm x.tar; done
+          python3 theme-audit/ci-matrix-report.py all all/CI-MATRIX.md > /dev/null 2> all/report.err || echo "report exit $?"
+          python3 theme-audit/sm_jobs.py all/CI-MATRIX.md summary >> "$GITHUB_STEP_SUMMARY"
+          tar -cf r.tar -C all . && python3 tools/klr_crypt.py enc r.tar site-matrix.enc && rm -rf r.tar all
+      - uses: actions/upload-artifact@v4
+        with: { name: site-matrix-enc, path: site-matrix.enc, retention-days: 3 }

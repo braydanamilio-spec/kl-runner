@@ -1,0 +1,85 @@
+name: image-qa
+# Mockup QA signal (open_clip ViT-L/14 + LAION aesthetic head) on live product images. Feeds the review; never a verdict.
+# Input: branch <bundle> with in.enc = encrypted JSON {"mode": "calibrate|report", "handles": [...] (empty = all live), "per": 3}.
+# Output: image-qa-enc (IMAGE-QA.md, scores-*.json, thresholds), encrypted. Job names carry only a shard index.
+on:
+  workflow_dispatch:
+    inputs:
+      bundle: { description: 'input branch (in/<random>) holding in.enc', required: true }
+permissions: { contents: read }
+env:
+  KL_RUNNER_KEY: ${{ secrets.KL_RUNNER_KEY }}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        env: { BUNDLE: '${{ inputs.bundle }}' }
+        run: |
+          pip install -q cryptography
+          git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
+          python3 tools/klr_crypt.py dec in.enc in.json > /dev/null
+          python3 tools/iqa_jobs.py in.json count >> "$GITHUB_OUTPUT"
+  score:
+    needs: plan
+    name: score ${{ matrix.k }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+            ~/.cache/clip
+            pod-sync/bin/models
+          key: image-qa-vitl14-v1
+      - name: install
+        run: |
+          pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install -q open-clip-torch==4.2.2 pillow cryptography
+          mkdir -p pod-sync/bin/models
+          [ -f "pod-sync/bin/models/sac+logos+ava1-l14-linearMSE.pth" ] || curl -sSL -o "pod-sync/bin/models/sac+logos+ava1-l14-linearMSE.pth" "https://github.com/christophschuhmann/improved-aesthetic-predictor/raw/main/sac%2Blogos%2Bava1-l14-linearMSE.pth"
+      - name: score (log kept inside the encrypted output)
+        env: { BUNDLE: '${{ inputs.bundle }}', K: '${{ matrix.k }}' }
+        run: |
+          git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
+          python3 tools/klr_crypt.py dec in.enc in.json > /dev/null && rm in.enc
+          mkdir -p o && python3 tools/iqa_jobs.py in.json job "$K" > o/hs.txt
+          python pod-sync/tools/image_qa.py score --live "$(cat o/hs.txt)" --out o/scores-$K.json > o/score-$K.log 2>&1 || echo "score exit $?"
+          rm o/hs.txt && tar -cf o.tar -C o . && python3 tools/klr_crypt.py enc o.tar iqa-$K.enc && rm o.tar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'iqa-${{ matrix.k }}', path: 'iqa-*.enc', if-no-files-found: ignore, retention-days: 3 }
+  report:
+    needs: [plan, score]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'iqa-*', path: enc, merge-multiple: true }
+      - name: report (encrypted)
+        env: { BUNDLE: '${{ inputs.bundle }}' }
+        run: |
+          pip install -q cryptography
+          git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
+          python3 tools/klr_crypt.py dec in.enc in.json > /dev/null && rm in.enc
+          mkdir -p all
+          for f in enc/*.enc; do python3 tools/klr_crypt.py dec "$f" x.tar > /dev/null && tar -xf x.tar -C all && rm x.tar; done
+          CAL=$(python3 -c "import json;print('--calibrate' if json.load(open('in.json')).get('mode','calibrate')=='calibrate' else '')")
+          python3 pod-sync/tools/image_qa.py report all/scores-*.json --out all/IMAGE-QA.md $CAL > /dev/null 2> all/report.err || echo "report exit $?"
+          cp pod-sync/data/image_qa_thresholds.json all/ 2>/dev/null || true
+          python3 tools/iqa_jobs.py all/IMAGE-QA.md summary >> "$GITHUB_STEP_SUMMARY"
+          tar -cf r.tar -C all . && python3 tools/klr_crypt.py enc r.tar image-qa.enc && rm -rf r.tar all in.json
+      - uses: actions/upload-artifact@v4
+        with: { name: image-qa-enc, path: image-qa.enc, retention-days: 3 }
