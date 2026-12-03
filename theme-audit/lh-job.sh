@@ -10,5 +10,5 @@ for u in "$@"; do
     try{const r=JSON.parse(fs.readFileSync("theme-audit/out/lh/r.json"));const c=r.categories,x=r.audits;
       a.push({url:u,perf:Math.round(c.performance.score*100),a11y:Math.round(c.accessibility.score*100),bp:Math.round(c["best-practices"].score*100),seo:Math.round(c.seo.score*100),lcp:Math.round(x["largest-contentful-paint"].numericValue),cls:+x["cumulative-layout-shift"].numericValue.toFixed(3),tbt:Math.round(x["total-blocking-time"].numericValue),fcp:Math.round(x["first-contentful-paint"].numericValue),err:r.runtimeError&&r.runtimeError.code})}catch(e){a.push({url:u,err:"no result"})}
     fs.writeFileSync(f,JSON.stringify(a));' "$u"
-  rm -f theme-audit/out/lh/r.json; sleep 15
+  mv -f theme-audit/out/lh/r.json theme-audit/out/lh/raw-$N-$((++K)).json 2>/dev/null; sleep 15
 done

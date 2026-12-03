@@ -43,7 +43,7 @@ for (const h of HS) {
       st = r ? r.status() : 0; if (st === 429 || (r && /Too Many Requests|Just a moment/i.test(await p.title().catch(() => '')))) { await sleep(20000 * (t + 1)); continue; } break;
     }
     rec.status = st; rec.loadMs = Date.now() - t0;
-    if (st === 429 || /Just a moment/i.test(await p.title().catch(() => ''))) { rec.blocked = true; results.push(rec); await ctx.close(); await sleep(PACE); continue; }
+    if (st === 429 || /Just a moment|Verify your browser/i.test(await p.title().catch(() => ''))) { rec.blocked = true; results.push(rec); await ctx.close(); await sleep(PACE); continue; }
     if (st !== 200) add('high', 'load', `HTTP ${st} ${rec.navErr || ''}`);
     await p.waitForLoadState('networkidle', { timeout: C.throttle ? 40000 : 15000 }).catch(() => {});
     await p.addStyleTag({ content: '#shopify-pc__banner,[id*=pc__banner],shopify-chat,#PBarNextFrameWrapper{display:none!important}' }).catch(() => {});
@@ -90,7 +90,7 @@ for (const h of HS) {
     }
     // personalizer
     if (page.kltInput) {
-      const r = await p.evaluate(async () => { const i = document.querySelector('input.klt-i'); const ov = document.querySelector('.klt-ov'); const a = ov ? ov.innerHTML.length : -1; i.focus(); i.value = 'Emma'; i.dispatchEvent(new Event('input', { bubbles: true })); await new Promise(r => setTimeout(r, 800)); const z = ov ? ov.innerHTML.length : -1; return { hasOv: !!ov, changed: a !== z || (ov && /Emma/.test(ov.textContent)) }; }).catch(() => ({ err: 1 }));
+      const r = await p.evaluate(async () => { const i = document.querySelector('input.klt-i'); const ov = document.querySelector('.klt-ov'); const a = ov ? ov.innerHTML.length : -1; i.focus(); i.value = 'Quinn'; i.dispatchEvent(new Event('input', { bubbles: true })); await new Promise(r => setTimeout(r, 800)); const z = ov ? ov.innerHTML.length : -1; return { hasOv: !!ov, changed: a !== z || (ov && /Quinn/i.test(ov.textContent)) }; }).catch(() => ({ err: 1 }));
       rec.info.pz = r; if (!r.hasOv) add('high', 'custom', 'personalizer has no preview overlay'); else if (!r.changed) add('medium', 'custom', 'preview did not change after typing a name');
     }
     // add to cart on non-personalized products only (personalized flow is covered by pz-matrix)
