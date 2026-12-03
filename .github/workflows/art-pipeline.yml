@@ -39,12 +39,13 @@ jobs:
           per = max(1, int(os.environ["PER"] or 6))
           sh = [ids[i:i + per] for i in range(0, len(ids), per)][:20]
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write("matrix=" + json.dumps({"include": [{"k": k, "ids": ",".join(s)} for k, s in enumerate(sh)]}) + "\n"); f.write(f"n={len(ids)}\n")
+              f.write("matrix=" + json.dumps({"k": list(range(len(sh)))}) + "\n"); f.write(f"n={len(ids)}\n")
           print(len(ids), "images in", len(sh), "shards")
           EOF
   run:
     needs: plan
     if: needs.plan.outputs.n != '0'
+    name: run ${{ matrix.k }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -52,7 +53,6 @@ jobs:
       max-parallel: 20
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     env:
-      ART_IDS: ${{ matrix.ids }}
       U2NET_HOME: ${{ github.workspace }}/.u2net
       ART_SR_MODEL: ${{ inputs.sr_model || 'x4plus' }}
       ART_CUTOUT: ${{ inputs.cutout_model || 'isnet-general-use' }}
@@ -83,9 +83,19 @@ jobs:
         run: |
           git fetch -q --depth 1 origin "refs/heads/$BUNDLE" && git show FETCH_HEAD:in.enc > in.enc
           python3 tools/klr_crypt.py dec in.enc in.tar > /dev/null && rm in.enc && tar -xf in.tar && rm in.tar && find designs -name '._*' -delete
+      - name: shard ids (computed after decrypt, never in the job name or env shown in the log)
+        env: { PER: '${{ inputs.per_shard }}', K: '${{ matrix.k }}' }
+        run: |
+          python3 - <<'PY'
+          import glob, os
+          ids = sorted({os.path.basename(f)[:-4] for f in glob.glob("designs/_downloads/*/chatgpt/*.png")})
+          per, k = max(1, int(os.environ["PER"] or 6)), int(os.environ["K"])
+          open(".ids", "w").write(",".join(ids[k * per:(k + 1) * per]))  # a file, not GITHUB_ENV (env values are echoed in step headers)
+          PY
       - name: pipeline (log kept inside the encrypted output)
         env: { RASTER: '${{ inputs.raster }}' }
         run: |
+          export ART_IDS=$(cat .ids)
           R=$(python3 -c "import os;s=set(os.environ['ART_IDS'].split(','));print(' '.join(i for i in os.environ['RASTER'].split(',') if i in s))")
           python pod-sync/tools/art_pipeline.py ${{ inputs.upscale == '1' && '--upscale' || '' }} ${R:+--raster $R} > pipeline.log 2>&1 || echo "pipeline exit $?"
           mkdir -p designs/vector
