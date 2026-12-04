@@ -1,0 +1,6 @@
+node_modules/
+__pycache__/
+# decrypted render assets (only assets.enc is committed)
+kl-render/render/data/
+kl-render/render/fonts/
+kl-render/studio/

@@ -1,0 +1,37 @@
+name: kl-render
+# Print-file render for personalized orders, on a PUBLIC repo. Started by the Studio Worker (workflow_dispatch, no inputs).
+# Order data is fetched over TLS with a repo secret, rendered in memory and sent back to the Worker: never logged, cached or uploaded as an artifact.
+# Do not add: inputs, upload-artifact, caches of outputs, debug output of rows.
+on:
+  workflow_dispatch: {}
+concurrency:
+  group: kl-render
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install
+        working-directory: kl-render
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Decrypt render assets
+        env:
+          KL_RUNNER_KEY: ${{ secrets.KL_RUNNER_KEY }}
+        run: |
+          pip install -q cryptography==44.0.0
+          python3 tools/klr_crypt.py dec kl-render/assets.enc "$RUNNER_TEMP/assets.tgz" >/dev/null
+          tar -xzf "$RUNNER_TEMP/assets.tgz" -C kl-render
+          rm -f "$RUNNER_TEMP/assets.tgz"
+      - name: Render and report back
+        working-directory: kl-render
+        env:
+          STUDIO_URL: ${{ secrets.STUDIO_URL }}
+          RENDER_CALLBACK_SECRET: ${{ secrets.RENDER_CALLBACK_SECRET }}
+        run: node ci.mjs
