@@ -1,9 +1,11 @@
 name: kl-render
-# Print-file render for personalized orders, on a PUBLIC repo. Started by the Studio Worker (workflow_dispatch, no inputs).
+# Print-file render for personalized orders, on a PUBLIC repo. Runs on a schedule (or by hand), no inputs.
 # Order data is fetched over TLS with a repo secret, rendered in memory and sent back to the Worker: never logged, cached or uploaded as an artifact.
 # Do not add: inputs, upload-artifact, caches of outputs, debug output of rows.
 on:
   workflow_dispatch: {}
+  schedule:
+    - cron: '*/15 * * * *'   # polls the Worker for pending renders: no dispatch token needed
 concurrency:
   group: kl-render
   cancel-in-progress: false
