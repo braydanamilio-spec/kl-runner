@@ -115,6 +115,10 @@ def main():
     _rf = ROOT / "designs/chatgpt-queue/rejected.txt"   # ids reviewed by eye and retired (one per line, # comments)
     if _rf.exists(): rejected |= {l.split("#")[0].strip() for l in _rf.read_text().splitlines() if l.split("#")[0].strip()}
     pngs = {k: v for k, v in pngs.items() if k not in rejected}
+    for rid in a.raster:
+        if rid in pngs and rid.startswith("deep-"): raster(rid, pngs[rid])
+    # deep-* = soft-shaded raster line (personalization/CLIPART-DEEP): never trace, QC or requeue as flat vector
+    pngs = {k: v for k, v in pngs.items() if not k.startswith("deep-")}
     todo = [p for rid, p in pngs.items() if rid in a.redo or not (VEC / rid / "qc.json").exists()]
     if todo:
         subprocess.run([str(PY), str(ROOT / "pod-sync/tools/vectorize.py"), *(["--upscale"] if a.upscale else []), *map(str, todo)])
