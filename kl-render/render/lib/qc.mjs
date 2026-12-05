@@ -15,6 +15,7 @@ export const LIMITS = {
   maxBytes: 19 * 1024 * 1024,   // Shopify Files generic FILE limit ~20 MB (Apps Script endpoint: 25 MB)
 };
 const NAME_RE = /^\p{L}[\p{L}\p{M} '’.&-]*$/u;
+const LINE_RE = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} '’.&,:#!·\/-]*$/u;   // field.line (headline / date / address lines)
 const EMOJI_RE = /[\p{Extended_Pictographic}‍️⃣]/u;
 const HIDDEN_RE = /[\u0000-\u001f\u007f​-‏‪-‮⁠⁦-⁩﻿]/u;
 // small obscenity / slur / hate list, matched on whole words and on the letters-only form of each name
@@ -42,7 +43,7 @@ export function checkFields(tpl, design, props, shape) {
     if (EMOJI_RE.test(v)) fails.push({ code: 'emoji', msg: f.label + ': contains emoji' });
     if (f.type === 'year') { if (!/^(19|20)\d\d$/.test(v)) fails.push({ code: 'year', msg: f.label + ': "' + v + '" is not a 4-digit year' }); continue; }
     if (f.type === 'pills') { if (f.opts && !f.opts.includes(v)) warns.push({ code: 'pill', msg: f.label + ': "' + v + '" is not one of the offered options' }); continue; }
-    if (!NAME_RE.test(v) && !EMOJI_RE.test(v)) fails.push({ code: 'chars', msg: f.label + ': "' + v + '" has characters outside letters, space and \' - . &' });
+    if (!(f.line ? LINE_RE : NAME_RE).test(v) && !EMOJI_RE.test(v)) fails.push({ code: 'chars', msg: f.label + ': "' + v + '" has characters outside letters, space and \' - . &' });
     const sm = (shapeProfile(tpl, shape) || {}).max, smax = sm && sm[f.id];
     if (smax && [...v].length > smax) fails.push({ code: 'shape_max', msg: f.label + ': ' + [...v].length + ' chars > max ' + smax + ' for the ' + shape + ' shape' });
     else if (f.max && [...v].length > f.max) warns.push({ code: 'too_long', msg: f.label + ': ' + [...v].length + ' chars > max ' + f.max });
