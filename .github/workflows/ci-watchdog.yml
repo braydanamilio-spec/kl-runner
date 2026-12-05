@@ -3,6 +3,10 @@ name: ci-watchdog
 # kl-render is never re-run: its own schedule retries.
 on:
   workflow_dispatch: {}
+  # GitHub often skips short cron schedules, so also run whenever a job workflow finishes.
+  workflow_run:
+    workflows: [art-pipeline, art-ab, site-matrix, pz-deep, image-qa]
+    types: [completed]
   schedule:
     - cron: '*/5 * * * *'
 concurrency: { group: ci-watchdog, cancel-in-progress: false }
