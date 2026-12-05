@@ -1,0 +1,47 @@
+name: ci-watchdog
+# Every 5 minutes: cancel hung or never-started runs, re-run failed ones once. Logs only workflow names and run ids.
+# kl-render is never re-run: its own schedule retries.
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: '*/5 * * * *'
+concurrency: { group: ci-watchdog, cancel-in-progress: false }
+permissions: { actions: write }
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const repo = context.repo, now = Date.now();
+            const mins = t => (now - Date.parse(t)) / 60000;
+            // minutes a whole run may stay in progress before it is treated as hung
+            const LIMIT = { 'art-ab': 330, 'art-pipeline': 180, 'kl-render': 40 };
+            const { data } = await github.rest.actions.listWorkflowRunsForRepo({ ...repo, per_page: 50 });
+            const report = [];
+            for (const r of data.workflow_runs) {
+              if (r.name === 'ci-watchdog') continue;
+              const run = { ...repo, run_id: r.id };
+              const age = mins(r.run_started_at || r.created_at);
+              try {
+                if (['queued', 'waiting', 'pending'].includes(r.status) && age > 30) {
+                  await github.rest.actions.cancelWorkflowRun(run);
+                  report.push(`cancel stuck-queued ${r.name} ${r.id}`);
+                } else if (r.status === 'in_progress' && age > (LIMIT[r.name] || 90)) {
+                  await github.rest.actions.cancelWorkflowRun(run);
+                  report.push(`cancel hung ${r.name} ${r.id}`);
+                } else if (['failure', 'timed_out', 'startup_failure'].includes(r.conclusion)
+                           && r.run_attempt === 1 && r.name !== 'kl-render' && mins(r.updated_at) < 60) {
+                  await github.rest.actions.reRunWorkflowFailedJobs(run);
+                  report.push(`rerun ${r.name} ${r.id}`);
+                } else if (r.conclusion === 'failure' && mins(r.updated_at) < 60) {
+                  report.push(`still red ${r.name} ${r.id}`);
+                }
+              } catch (e) { report.push(`could not act on ${r.name} ${r.id}: ${e.status}`); }
+            }
+            core.info(report.join('\n') || 'all clear');
+            // a run that stays red after its retry needs a person: show it as a warning
+            const red = report.filter(l => l.startsWith('still red') && !l.includes('kl-render'));
+            if (red.length) core.warning(red.join('; '));
